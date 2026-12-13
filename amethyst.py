@@ -29,9 +29,6 @@ import time
 import random
 import shutil
 import socket
-import select
-import termios
-import tty
 import subprocess
 import threading
 import sqlite3
@@ -42,6 +39,45 @@ import hashlib
 from typing import Optional, List, Dict, Tuple
 
 import requests
+
+__version__ = "0.9.0-rc2"
+
+IS_WINDOWS = os.name == "nt"
+
+if IS_WINDOWS:
+    import msvcrt
+
+    termios = None  # type: ignore[assignment]
+    tty = None  # type: ignore[assignment]
+else:
+    import select
+    import termios
+    import tty
+
+
+def _enable_windows_vt() -> None:
+    """Включает обработку ANSI/VT в консоли Windows 10+."""
+    if not IS_WINDOWS:
+        return
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_uint32()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+    except Exception:
+        pass
+
+
+if IS_WINDOWS:
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    _enable_windows_vt()
 
 try:
     from PIL import Image
@@ -93,7 +129,225 @@ BROWSER_AUTH_FILE = os.path.join(DATA_DIR, "browser_auth.json")
 PLAYLISTS_FILE = os.path.join(DATA_DIR, "playlists.json")
 ACCOUNT_PLAYLISTS_FILE = os.path.join(DATA_DIR, "account_playlists.json")
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
-MPV_BIN = "mpv"
+MPV_BIN = "mpv.exe" if IS_WINDOWS else "mpv"
+
+
+def mpv_install_hint() -> str:
+    if IS_WINDOWS:
+        return "[!] mpv not found. Install mpv for Windows (https://mpv.io/installation/) and add it to PATH."
+    return t("[!] mpv not found. Install it: sudo pacman -S mpv")
+
+
+_MPV_OPTIONS: Optional[set] = None
+
+
+def mpv_options() -> set:
+    """Кэшированный список опций установленного mpv (для старых версий)."""
+    global _MPV_OPTIONS
+    if _MPV_OPTIONS is not None:
+        return _MPV_OPTIONS
+    opts: set = set()
+    try:
+        out = subprocess.run(
+            [MPV_BIN, "--no-config", "--list-options"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0,
+        ).stdout
+        for line in out.splitlines():
+            line = line.strip().lstrip("--").split(" ", 1)[0].rstrip("=<>")
+            if line:
+                opts.add(line)
+    except Exception:
+        pass
+    _MPV_OPTIONS = opts
+    return opts
+
+
+class AudioVisualizer:
+    """Аудиовизуализатор: cava, Windows WASAPI (soundcard) или демо-режим."""
+
+    _BLOCKS = " ▁▂▃▄▅▆▇█"
+    _ANSI_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;]*[A-Za-z]")
+
+    def __init__(self, data_dir: str):
+        self.data_dir = data_dir
+        self.bars: List[int] = []
+        self.backend = "off"
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._proc: Optional[subprocess.Popen] = None
+        self._phase = 0.0
+
+    @property
+    def active(self) -> bool:
+        return self.backend != "off"
+
+    def start(self):
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        # mpv только что стартовал: даём ему время поднять аудиовыход,
+        # иначе cava подключится к старому источнику и будет показывать ноль.
+        time.sleep(0.7)
+        if self._stop.is_set():
+            return
+        # cava — системная зависимость: ищем в PATH (на Windows shutil.which
+        # найдёт cava.exe из официального MSI-установщика).
+        cava_bin = shutil.which("cava")
+        if cava_bin:
+            self._cava_bin = cava_bin
+            if self._start_cava():
+                return
+        if IS_WINDOWS and self._start_wasapi():
+            return
+        self._start_demo()
+
+    def _start_cava(self) -> bool:
+        cfg = os.path.join(self.data_dir, "cava.conf")
+        try:
+            with open(cfg, "w", encoding="utf-8") as f:
+                # raw-режим: cava отдаёт числа по stdout, даже когда он не TTY.
+                # Обычный терминальный вывод при чтении через pipe пуст.
+                f.write(
+                    "[general]\n"
+                    "bars = 64\n"
+                    "\n"
+                    "[output]\n"
+                    "method = raw\n"
+                    "raw_target = /dev/stdout\n"
+                    "data_format = ascii\n"
+                    "ascii_max_range = 100\n"
+                    "bar_delimiter = 59\n"
+                    "frame_delimiter = 10\n"
+                )
+        except OSError:
+            return False
+        try:
+            self._proc = subprocess.Popen(
+                [self._cava_bin, "-p", cfg],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0,
+            )
+        except OSError:
+            return False
+        self.backend = "cava"
+        self._thread = threading.Thread(target=self._cava_loop, daemon=True)
+        self._thread.start()
+        return True
+
+    def _cava_loop(self):
+        assert self._proc is not None and self._proc.stdout is not None
+        while not self._stop.is_set():
+            line = self._proc.stdout.readline()
+            if not line:
+                break
+            bars = []
+            for part in line.strip().split(";"):
+                try:
+                    bars.append(max(0, min(100, int(part))))
+                except (TypeError, ValueError):
+                    continue
+            if bars:
+                new = bars[-80:]
+                # Сглаживание: меньше «дёрганья» между кадрами cava.
+                if len(self.bars) == len(new):
+                    self.bars = [
+                        int(old * 0.78 + val * 0.22)
+                        for old, val in zip(self.bars, new)
+                    ]
+                else:
+                    self.bars = new
+        self.bars = []
+
+    def _start_wasapi(self) -> bool:
+        try:
+            import numpy as np
+            import soundcard as sc
+
+            speaker = sc.default_speaker()
+            samplerate = 44100
+
+            def loop():
+                try:
+                    with speaker.record(samplerate=samplerate, channels=2) as rec:
+                        while not self._stop.is_set():
+                            data = rec.read(1024)
+                            if data is None or not len(data):
+                                continue
+                            mono = np.asarray(data).mean(axis=1)
+                            spectrum = np.abs(np.fft.rfft(mono))[:64]
+                            peak = float(spectrum.max()) or 1.0
+                            self.bars = [
+                                min(100, int(100 * float(v) / peak)) for v in spectrum
+                            ]
+                except Exception:
+                    self.bars = []
+
+            self.backend = "wasapi"
+            self._thread = threading.Thread(target=loop, daemon=True)
+            self._thread.start()
+            return True
+        except Exception:
+            return False
+
+    def _start_demo(self):
+        self.backend = "demo"
+
+        def loop():
+            while not self._stop.is_set():
+                self._phase += 0.12
+                self.bars = [
+                    int(12 + 70 * abs(
+                        (i % 11) / 10.0 * 0.5
+                        + 0.5 * abs(((self._phase + i * 0.17) % 6.28) / 6.28 - 0.5) * 2
+                    ))
+                    for i in range(32)
+                ]
+                self._stop.wait(0.09)
+
+        self._thread = threading.Thread(target=loop, daemon=True)
+        self._thread.start()
+
+    def render(self, cols: int, colors: Optional[List[Tuple[int, int, int]]] = None) -> str:
+        if not self.active or cols < 10 or not self.bars:
+            return ""
+        n = max(8, min(64, cols // 2))
+        bars = self.bars[:n]
+        if len(bars) < n:
+            bars = bars + [0] * (n - len(bars))
+
+        out = []
+        for i, v in enumerate(bars):
+            ch = self._BLOCKS[min(len(self._BLOCKS) - 1, v * len(self._BLOCKS) // 101)]
+            if colors:
+                rgb = colors[min(len(colors) - 1, i * len(colors) // max(1, n))]
+                r, g, b = (max(40, min(255, int(c))) for c in rgb)
+                out.append(f"\x1b[38;2;{r};{g};{b}m{ch}")
+            else:
+                out.append(ch)
+        chars = "".join(out)
+        prefix = "" if (colors or self.backend != "demo") else "\x1b[2m"
+        return f" {prefix}{chars}\x1b[0m"
+
+    def stop(self):
+        self._stop.set()
+        if self._proc is not None and self._proc.poll() is None:
+            try:
+                self._proc.terminate()
+                self._proc.wait(timeout=2)
+            except Exception:
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
+        self._proc = None
+        self.bars = []
 
 # Старые версии хранили данные рядом со скриптом — переносим их один раз.
 LEGACY_DATA_FILES = (
@@ -200,6 +454,8 @@ RU: Dict[str, str] = {
     "[!] YTMusic error: {error}": "[!] Ошибка YTMusic: {error}",
     "[+] YTMusic in guest mode (fallback)": "[+] YTMusic в гостевом режиме (fallback)",
     "[!] Could not save the playlist list: {error}": "[!] Не удалось сохранить список плейлистов: {error}",
+    "[!] Could not read saved playlists: {error}": "[!] Не удалось прочитать сохранённые плейлисты: {error}",
+    "[!] Saved playlists have invalid format": "[!] Сохранённые плейлисты имеют неверный формат",
     "[!] Sign in first (option 8)": "[!] Сначала войдите в аккаунт (пункт 8)",
     "[*] Loading playlists from your account…": "[*] Загружаю плейлисты из аккаунта…",
     "[!] Could not load playlists: {error}": "[!] Не удалось получить плейлисты: {error}",
@@ -223,6 +479,9 @@ RU: Dict[str, str] = {
     "[*] Found cookie in {browser}, checking…": "[*] Нашёл cookie в {browser}, проверяю…",
     "[!] Checked: {tried}": "[!] Проверено: {tried}",
     "[!] No active YouTube Music session found.": "[!] Активная сессия YouTube Music не найдена.",
+    "[!] Could not read Firefox cookies: {error}": "[!] Не удалось прочитать cookie Firefox: {error}",
+    "[!] Could not pause playback": "[!] Не удалось поставить на паузу",
+    "[!] Could not resume playback": "[!] Не удалось продолжить воспроизведение",
     "    Sign in at music.youtube.com in your browser and try option 8 again,": "    Войди на music.youtube.com в браузере и повтори пункт 8,",
     "    or paste headers manually (option 2).": "    либо используй ручную вставку заголовков (пункт 2).",
     "=== Manual sign-in (like Kanon) ===": "=== Ручной вход (как в Kanon) ===",
@@ -395,6 +654,18 @@ def tracks_label(count: int) -> str:
     return f"{count} track" if count == 1 else f"{count} tracks"
 
 
+def artist_names(track: Optional[Dict]) -> str:
+    """Безопасное получение имён исполнителей ( artists может быть null )."""
+    if not isinstance(track, dict):
+        return ""
+    artists = track.get("artists") or []
+    if not isinstance(artists, list):
+        return ""
+    return ", ".join(
+        str(a.get("name", "")) for a in artists if isinstance(a, dict)
+    )
+
+
 LANG = detect_lang()
 
 YTM_ORIGIN = "https://music.youtube.com"
@@ -405,20 +676,35 @@ LRCLIB_HEADERS = {"User-Agent": "amethyst/1.0 (https://github.com/)"}
 # --------------------------------------------------------------------------
 #  Вход без Google Cloud Console: cookie из браузера (как в Kanon)
 # --------------------------------------------------------------------------
-FIREFOX_ROOTS = [
-    os.path.expanduser("~/.mozilla/firefox"),
-    os.path.expanduser("~/.config/mozilla/firefox"),
-    os.path.expanduser("~/.var/app/org.mozilla.firefox/.mozilla/firefox"),
-]
+if IS_WINDOWS:
+    _APPDATA = os.environ.get("APPDATA") or os.path.expanduser("~")
+    _LOCALAPPDATA = os.environ.get("LOCALAPPDATA") or os.path.join(_APPDATA, "..", "Local")
+    FIREFOX_ROOTS = [os.path.join(_APPDATA, "Mozilla", "Firefox", "Profiles")]
+    CHROMIUM_BROWSERS = [
+        ("chrome", os.path.join(_LOCALAPPDATA, "Google", "Chrome", "User Data")),
+        ("edge", os.path.join(_LOCALAPPDATA, "Microsoft", "Edge", "User Data")),
+        ("brave", os.path.join(_LOCALAPPDATA, "BraveSoftware", "Brave-Browser", "User Data")),
+        ("vivaldi", os.path.join(_LOCALAPPDATA, "Vivaldi", "User Data")),
+        ("opera", os.path.join(_APPDATA, "Opera Software", "Opera Stable")),
+    ]
+else:
+    FIREFOX_ROOTS = [
+        os.path.expanduser("~/.mozilla/firefox"),
+        os.path.expanduser("~/.config/mozilla/firefox"),
+        os.path.expanduser("~/.var/app/org.mozilla.firefox/.mozilla/firefox"),
+    ]
 
-CHROMIUM_BROWSERS = [
-    ("chromium", "~/.config/chromium"),
-    ("chrome", "~/.config/google-chrome"),
-    ("brave", "~/.config/BraveSoftware/Brave-Browser"),
-    ("edge", "~/.config/microsoft-edge"),
-    ("vivaldi", "~/.config/vivaldi"),
-    ("opera", "~/.config/opera"),
-]
+    CHROMIUM_BROWSERS = [
+        ("chromium", "~/.config/chromium"),
+        ("chrome", "~/.config/google-chrome"),
+        ("brave", "~/.config/BraveSoftware/Brave-Browser"),
+        ("edge", "~/.config/microsoft-edge"),
+        ("vivaldi", "~/.config/vivaldi"),
+        ("opera", "~/.config/opera"),
+    ]
+
+# yt-dlp умеет расшифровывать cookie всех этих браузеров (включая DPAPI в Windows).
+ALL_BROWSERS = ["firefox", "chrome", "edge", "brave", "vivaldi", "opera", "chromium"]
 
 
 def _firefox_cookie_dbs() -> List[str]:
@@ -499,9 +785,10 @@ def _read_firefox_cookies(db: str) -> Dict[str, str]:
 
 def _read_browser_cookies_ytdlp(browser: str) -> Dict[str, str]:
     """Cookie Chromium-подобных браузеров через yt-dlp (умеет расшифровку)."""
-    venv_bin = os.path.join(os.path.dirname(sys.executable), "yt-dlp")
-    ytdlp = shutil.which("yt-dlp")
-    if not ytdlp and os.access(venv_bin, os.X_OK):
+    exe = "yt-dlp.exe" if IS_WINDOWS else "yt-dlp"
+    venv_bin = os.path.join(os.path.dirname(sys.executable), exe)
+    ytdlp = shutil.which(exe) or shutil.which("yt-dlp")
+    if not ytdlp and os.path.exists(venv_bin) and os.access(venv_bin, os.X_OK):
         ytdlp = venv_bin
     if not ytdlp:
         return {}
@@ -523,7 +810,8 @@ def _read_browser_cookies_ytdlp(browser: str) -> Dict[str, str]:
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=90,
+            timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0,
         )
         cookies: Dict[str, str] = {}
         now = time.time()
@@ -776,13 +1064,41 @@ def fit_text(text: str, cols: int) -> str:
 # --------------------------------------------------------------------------
 #  Управление mpv через IPC
 # --------------------------------------------------------------------------
+class _PipeClient:
+    """Минимальный клиент именованной трубы Windows для IPC mpv."""
+
+    def __init__(self, path: str):
+        self._f = open(path, "r+b", buffering=0)
+
+    def settimeout(self, _timeout: float) -> None:
+        pass
+
+    def sendall(self, data: bytes) -> None:
+        self._f.write(data)
+
+    def recv(self, _size: int) -> bytes:
+        # mpv пишет построчно; читаем по байту, чтобы не ждать _size байт.
+        return self._f.read(1)
+
+    def close(self) -> None:
+        try:
+            self._f.close()
+        except Exception:
+            pass
+
+
 class MpvController:
     def __init__(self):
         self.proc: Optional[subprocess.Popen] = None
-        self.sock_path = f"/tmp/amethyst_mpv_{os.getpid()}.sock"
-        self.sock: Optional[socket.socket] = None
+        suffix = f"{os.getpid()}_{id(self)}"
+        if IS_WINDOWS:
+            self.sock_path = rf"\\.\pipe\amethyst_mpv_{suffix}"
+        else:
+            self.sock_path = f"/tmp/amethyst_mpv_{suffix}.sock"
+        self.sock = None
         self._req_id = 0
-        self._lock = threading.Lock()
+        self._buf = b""
+        self._lock = threading.RLock()
 
     def _connect(self, timeout: float = 10.0) -> bool:
         deadline = time.time() + timeout
@@ -790,63 +1106,73 @@ class MpvController:
             if self.proc is not None and self.proc.poll() is not None:
                 return False
             try:
-                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                s.settimeout(3)
-                s.connect(self.sock_path)
-                self.sock = s
+                if IS_WINDOWS:
+                    self.sock = _PipeClient(self.sock_path)
+                else:
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s.settimeout(3)
+                    s.connect(self.sock_path)
+                    self.sock = s
                 return True
             except (FileNotFoundError, ConnectionRefusedError, OSError):
                 time.sleep(0.1)
         return False
 
     def start(self, url: str) -> bool:
+        if not IS_WINDOWS:
+            try:
+                os.unlink(self.sock_path)
+            except FileNotFoundError:
+                pass
         try:
-            os.unlink(self.sock_path)
-        except FileNotFoundError:
-            pass
-        try:
+            opts = mpv_options()
+            args = [MPV_BIN, "--no-video", "--no-terminal", "--really-quiet"]
+            if "force-window" in opts:
+                args.append("--force-window=no")
+            if "audio-display" in opts:
+                args.append("--audio-display=no")
+            if "ytdl-format" in opts:
+                args.append("--ytdl-format=bestaudio/best")
+            elif "script-opts" in opts:
+                args.append("--script-opts=ytdl_hook-ytdl_format=bestaudio/best")
+            args.append(f"--input-ipc-server={self.sock_path}")
+            args.append(url)
             self.proc = subprocess.Popen(
-                [
-                    MPV_BIN,
-                    "--no-video",
-                    "--no-terminal",
-                    "--really-quiet",
-                    "--audio-display=no",
-                    "--force-window=no",
-                    "--ytdl-format=bestaudio/best",
-                    f"--input-ipc-server={self.sock_path}",
-                    url,
-                ],
+                args,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
         except FileNotFoundError:
-            print(t("[!] mpv not found. Install it: sudo pacman -S mpv"))
+            print(mpv_install_hint())
             return False
-        return self._connect()
+        if not self._connect():
+            # Не оставляем «висящий» mpv, если IPC не поднялся.
+            self.stop()
+            return False
+        return True
 
     def _read_response(self, rid: int):
-        buf = b""
         deadline = time.time() + 3
-        while time.time() < deadline:
-            if self.sock is None:
-                return None
-            try:
-                chunk = self.sock.recv(65536)
-            except (socket.timeout, OSError):
-                return None
-            if not chunk:
-                return None
-            buf += chunk
-            while b"\n" in buf:
-                line, buf = buf.split(b"\n", 1)
+        with self._lock:
+            while time.time() < deadline:
+                if self.sock is None:
+                    return None
                 try:
-                    msg = json.loads(line.decode("utf-8", "replace"))
-                except json.JSONDecodeError:
-                    continue
-                if msg.get("request_id") == rid:
-                    return msg
+                    chunk = self.sock.recv(65536)
+                except (socket.timeout, OSError):
+                    return None
+                if not chunk:
+                    return None
+                self._buf += chunk
+                while b"\n" in self._buf:
+                    line, self._buf = self._buf.split(b"\n", 1)
+                    try:
+                        msg = json.loads(line.decode("utf-8", "replace"))
+                    except json.JSONDecodeError:
+                        continue
+                    if msg.get("request_id") == rid:
+                        return msg
         return None
 
     def command(self, *args):
@@ -868,8 +1194,9 @@ class MpvController:
             return msg.get("data")
         return None
 
-    def set_pause(self, state: bool):
-        return self.command("set_property", "pause", state)
+    def set_pause(self, state: bool) -> bool:
+        msg = self.command("set_property", "pause", state)
+        return bool(msg and msg.get("error") == "success")
 
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
@@ -894,10 +1221,12 @@ class MpvController:
             except Exception:
                 pass
             self.sock = None
-        try:
-            os.unlink(self.sock_path)
-        except FileNotFoundError:
-            pass
+        self._buf = b""
+        if not IS_WINDOWS:
+            try:
+                os.unlink(self.sock_path)
+            except FileNotFoundError:
+                pass
 
 
 # --------------------------------------------------------------------------
@@ -915,6 +1244,7 @@ class YouTubeMusicPlayer:
         self.is_playing = False
         self.is_paused = False
         self.mpv: Optional[MpvController] = None
+        self.visualizer = AudioVisualizer(DATA_DIR)
         self.view_active = False
         self._track_stop: Optional[threading.Event] = None
         self._track_lock = threading.RLock()
@@ -1182,11 +1512,30 @@ class YouTubeMusicPlayer:
         print(t("[*] Looking for an active YouTube Music session in browsers…"))
         tried: List[str] = []
 
+        # Универсальный путь: yt-dlp умеет читать cookie любого из браузеров
+        # ниже (включая расшифровку DPAPI в Windows).
+        for browser in ALL_BROWSERS:
+            tried.append(browser)
+            cookies = _read_browser_cookies_ytdlp(browser)
+            headers = build_browser_headers(cookies)
+            if not headers:
+                continue
+            print(t("[*] Found cookie in {browser}, checking…", browser=browser))
+            name = self._install_browser_headers(headers)
+            if name:
+                print(t("[+] Signed in as: {name}", name=name))
+                print(t("    Saved to {path}", path=BROWSER_AUTH_FILE))
+                self.import_account_playlists()
+                return True
+
+        # Fallback для Firefox без yt-dlp: читаем cookies.sqlite напрямую.
         for db in _firefox_cookie_dbs():
             profile = os.path.basename(os.path.dirname(db))
             tried.append(f"Firefox/{profile}")
-            cookies = _read_firefox_cookies(db)
-            if "__Secure-3PAPISID" not in cookies:
+            try:
+                cookies = _read_firefox_cookies(db)
+            except Exception as exc:
+                print(t("[!] Could not read Firefox cookies: {error}", error=exc))
                 continue
             headers = build_browser_headers(cookies)
             if not headers:
@@ -1196,23 +1545,6 @@ class YouTubeMusicPlayer:
             if name:
                 print(t("[+] Signed in as: {name}", name=name))
                 print(t("    Saved to {path}", path=BROWSER_AUTH_FILE))
-                self.import_account_playlists()
-                return True
-
-        for browser, path in CHROMIUM_BROWSERS:
-            if not os.path.isdir(os.path.expanduser(path)):
-                continue
-            tried.append(browser)
-            cookies = _read_browser_cookies_ytdlp(browser)
-            if "__Secure-3PAPISID" not in cookies:
-                continue
-            headers = build_browser_headers(cookies)
-            if not headers:
-                continue
-            print(t("[*] Found cookie in {browser}, checking…", browser=browser))
-            name = self._install_browser_headers(headers)
-            if name:
-                print(t("[+] Signed in as: {name}", name=name))
                 self.import_account_playlists()
                 return True
 
@@ -1333,7 +1665,7 @@ class YouTubeMusicPlayer:
         print("\n" + t("=== Search results ==="))
         for i, track in enumerate(results, 1):
             title = track.get("title", t("Unknown"))
-            artists = ", ".join(a.get("name", "") for a in track.get("artists", []))
+            artists = artist_names(track)
             album = track.get("album", {}).get("name", "") if track.get("album") else ""
             duration = track.get("duration", "")
             video_id = track.get("videoId", "")
@@ -1506,21 +1838,29 @@ class YouTubeMusicPlayer:
                 timed = self.ytmusic.get_lyrics(browse_id, timestamps=True)
             except Exception:
                 timed = None
-            if timed and getattr(timed, "has_timestamps", False):
+            if isinstance(timed, dict) and timed.get("hasTimestamps"):
                 entries = []
-                for line in getattr(timed, "lyrics", []):
-                    text = getattr(line, "text", None) or (line.get("text") if isinstance(line, dict) else None)
-                    start = getattr(line, "start_time", None)
-                    if start is None and isinstance(line, dict):
+                for line in timed.get("lyrics") or []:
+                    if isinstance(line, dict):
+                        text = line.get("text")
                         start = line.get("start_time")
+                    else:
+                        text = getattr(line, "text", None)
+                        start = getattr(line, "start_time", None)
                     if text and start is not None:
-                        entries.append((float(start), text))
+                        try:
+                            # ytmusicapi отдаёт start_time в миллисекундах.
+                            entries.append((float(start) / 1000.0, text))
+                        except (TypeError, ValueError):
+                            continue
                 if entries:
                     entries.sort()
                     return entries, None
             plain = self.ytmusic.get_lyrics(browse_id)
-            if plain and getattr(plain, "lyrics", None):
-                return None, plain.lyrics
+            if isinstance(plain, dict):
+                lyrics = plain.get("lyrics")
+                if isinstance(lyrics, str) and lyrics:
+                    return None, lyrics
         except Exception:
             pass
         return None, None
@@ -1539,6 +1879,7 @@ class YouTubeMusicPlayer:
             self.mpv = None
             self.is_playing = False
             self.is_paused = False
+            self.visualizer.stop()
             if mpv is not None:
                 mpv.stop()
 
@@ -1625,7 +1966,7 @@ class YouTubeMusicPlayer:
             self.lyrics_plain = None
 
         title = track.get("title", t("Unknown"))
-        artists = ", ".join(a.get("name", "") for a in track.get("artists", []))
+        artists = artist_names(track)
         if not self.view_active:
             print(f"\n[▶] {title} — {artists}")
 
@@ -1654,6 +1995,7 @@ class YouTubeMusicPlayer:
 
         if self.mpv is not None:
             self.mpv.command("set_property", "volume", self.volume)
+        self.visualizer.start()
         self.is_playing = True
         self.is_paused = False
         self._sync_thread = threading.Thread(
@@ -1694,17 +2036,36 @@ class YouTubeMusicPlayer:
 
     def pause(self):
         if self.is_playing and not self.is_paused and self.mpv is not None:
-            self.mpv.set_pause(True)
+            if not self.mpv.set_pause(True):
+                print(t("[!] Could not pause playback"))
+                return
             self.is_paused = True
             if not self.view_active:
                 print("\n" + t("[⏸] Paused"))
 
     def resume(self):
-        if self.is_paused and self.mpv is not None:
-            self.mpv.set_pause(False)
-            self.is_paused = False
-            if not self.view_active:
-                print("\n" + t("[▶] Resumed"))
+        if not self.is_paused or self.mpv is None:
+            return
+        # Явно снимаем паузу: на некоторых сборках mpv/PipeWire первый
+        # IPC-запрос теряется и звуковой движок остаётся в suspended-состоянии.
+        self.mpv.command("set_property", "pause", False)
+        time.sleep(0.05)
+        self.mpv.command("set_property", "pause", False)
+        self.mpv.command("set_property", "mute", False)
+        self.mpv.command("set_property", "volume", self.volume)
+
+        paused = self.mpv.get("pause")
+        if paused is True:
+            # Последняя попытка: переключить состояние через cycle.
+            self.mpv.command("cycle", "pause")
+            paused = self.mpv.get("pause")
+        if paused is True:
+            print(t("[!] Could not resume playback"))
+            return
+        self.is_paused = False
+        self.is_playing = True
+        if not self.view_active:
+            print("\n" + t("[▶] Resumed"))
 
     def set_volume(self, value: int) -> int:
         v = max(0, min(100, int(round(value))))
@@ -1727,9 +2088,7 @@ class YouTubeMusicPlayer:
     def show_current(self):
         if self.current_track:
             print("\n" + t("Current track: {title}", title=self.current_track.get("title")))
-            artists = ", ".join(
-                a.get("name", "") for a in self.current_track.get("artists", [])
-            )
+            artists = artist_names(self.current_track)
             print(t("Artist(s): {artists}", artists=artists))
             print(t("Video ID: {video_id}", video_id=self.current_track.get("videoId")))
             status = (
@@ -1751,7 +2110,7 @@ class YouTubeMusicPlayer:
             return 0, 0
 
         header = 2          # название + прогресс/громкость
-        footer = 1          # подсказка по клавишам
+        footer = 2          # визуализатор + подсказка по клавишам
         margin = 1
         # минимум строк под текст: половина свободной высоты, но 5..14
         free = max(1, rows - header - footer - margin)
@@ -1782,10 +2141,10 @@ class YouTubeMusicPlayer:
     def _build_text_lines(self, track, cols, rows, cover_rows, pos, dur):
         vid = track.get("videoId") if track else None
         total_rows = max(6, rows - 1)
-        lyr_rows = max(2, total_rows - cover_rows - 3)
+        lyr_rows = max(2, total_rows - cover_rows - 4)
 
         title = track.get("title", t("Unknown")) if track else ""
-        artists = ", ".join(a.get("name", "") for a in (track or {}).get("artists", []))
+        artists = artist_names(track or {})
         head1 = fit_text(f" {title} — {artists}", cols)
 
         status = "⏸" if self.is_paused else "▶"
@@ -1864,6 +2223,23 @@ class YouTubeMusicPlayer:
         Возвращает ("key", ch) | ("esc", None) | ("wheel", ±1) |
         ("arrow", "up|down|left|right") | ("mouse", btn) | ("seq", str) | None.
         """
+        if IS_WINDOWS:
+            deadline = time.time() + max(0.0, timeout)
+            arrows = {"H": "up", "P": "down", "M": "right", "K": "left"}
+            while time.time() < deadline:
+                if msvcrt.kbhit():
+                    ch = msvcrt.getwch()
+                    if ch in ("\x00", "\xe0"):
+                        ch2 = msvcrt.getwch()
+                        if ch2 in arrows:
+                            return ("arrow", arrows[ch2])
+                        return ("seq", ch + ch2)
+                    if ch == "\x03":  # Ctrl+C
+                        return ("key", ch)
+                    return ("key", ch)
+                time.sleep(0.01)
+            return None
+
         fd = sys.stdin.fileno()
         try:
             dr, _, _ = select.select([fd], [], [], timeout)
@@ -1942,8 +2318,8 @@ class YouTubeMusicPlayer:
             self.mpv.command("seek", delta, "relative")
 
     def _player_view(self):
-        fd = sys.stdin.fileno()
-        old = termios.tcgetattr(fd)
+        fd = None if IS_WINDOWS else sys.stdin.fileno()
+        old = None if IS_WINDOWS else termios.tcgetattr(fd)
         self.view_active = True
         last_vid = None
         last_cover_ready = None
@@ -1951,7 +2327,8 @@ class YouTubeMusicPlayer:
         text_start = 0
         idle_frames = 0
         try:
-            tty.setcbreak(fd)
+            if not IS_WINDOWS:
+                tty.setcbreak(fd)
             # alternate screen + скрыть курсор + включить mouse tracking (SGR)
             sys.stdout.write(
                 "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H\x1b[?1000h\x1b[?1006h"
@@ -2043,9 +2420,21 @@ class YouTubeMusicPlayer:
                 else:
                     sys.stdout.write(f"\x1b[{text_start + 1};1H")
                     sys.stdout.write("".join(text_lines))
+                vis_colors = None
+                if cover_img is not None:
+                    try:
+                        strip = cover_img.convert("RGB").resize((8, 1))
+                        vis_colors = [strip.getpixel((x, 0)) for x in range(8)]
+                    except Exception:
+                        pass
+                vis = self.visualizer.render(cols, vis_colors)
+                if vis:
+                    # Отдельная строка: обновляем полосы часто, не перерисовывая
+                    # обложку и лирику целиком.
+                    sys.stdout.write(f"\x1b[{rows};1H" + vis + "\x1b[K")
                 sys.stdout.flush()
 
-                ev = self._read_key(0.35)
+                ev = self._read_key(0.05)
                 if ev:
                     kind, val = ev
                     if kind == "esc" or (kind == "key" and val in ("q", "Q", "\x03")):
@@ -2085,14 +2474,15 @@ class YouTubeMusicPlayer:
                 self._halt()
                 self.queue = []
             self.view_active = False
-            try:
-                termios.tcsetattr(fd, termios.TCSADRAIN, old)
-            except Exception:
-                pass
-            try:
-                termios.tcflush(fd, termios.TCIFLUSH)
-            except Exception:
-                pass
+            if not IS_WINDOWS:
+                try:
+                    termios.tcsetattr(fd, termios.TCSADRAIN, old)
+                except Exception:
+                    pass
+                try:
+                    termios.tcflush(fd, termios.TCIFLUSH)
+                except Exception:
+                    pass
             if kitty_supported():
                 sys.stdout.write(kitty_delete_image())
             sys.stdout.write(
@@ -2103,16 +2493,36 @@ class YouTubeMusicPlayer:
     # ---------- Плейлисты ----------
 
     def _load_playlists(self):
-        if os.path.exists(PLAYLISTS_FILE):
+        if not os.path.exists(PLAYLISTS_FILE):
+            return
+        try:
+            with open(PLAYLISTS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as exc:
+            print(t("[!] Could not read saved playlists: {error}", error=exc))
+            # Сохраняем повреждённый файл, чтобы данные можно было восстановить.
             try:
-                with open(PLAYLISTS_FILE, "r", encoding="utf-8") as f:
-                    self.playlists = json.load(f)
-            except Exception:
-                self.playlists = {}
+                os.replace(PLAYLISTS_FILE, PLAYLISTS_FILE + ".bak")
+            except OSError:
+                pass
+            self.playlists = {}
+            return
+        if not isinstance(data, dict):
+            print(t("[!] Saved playlists have invalid format"))
+            try:
+                os.replace(PLAYLISTS_FILE, PLAYLISTS_FILE + ".bak")
+            except OSError:
+                pass
+            self.playlists = {}
+            return
+        self.playlists = data
 
     def _save_playlists(self):
-        with open(PLAYLISTS_FILE, "w", encoding="utf-8") as f:
-            json.dump(self.playlists, f, ensure_ascii=False, indent=2)
+        try:
+            with open(PLAYLISTS_FILE, "w", encoding="utf-8") as f:
+                json.dump(self.playlists, f, ensure_ascii=False, indent=2)
+        except OSError as exc:
+            print(t("[!] Could not save the playlist list: {error}", error=exc))
 
     def list_playlists(self):
         if not self.playlists and not self.account_playlists:
@@ -2172,19 +2582,20 @@ class YouTubeMusicPlayer:
             )
         )
         for i, track in enumerate(tracks, 1):
-            artists = ", ".join(a.get("name", "") for a in track.get("artists", []))
+            artists = artist_names(track)
             print(f"{i}. {track.get('title')} — {artists} | id: {track.get('videoId')}")
 
     def remove_from_playlist(self, name: str, index: int):
         if name not in self.playlists:
             print(t("[!] Playlist '{name}' not found", name=name))
             return
-        try:
-            removed = self.playlists[name].pop(index - 1)
-            self._save_playlists()
-            print(t("[-] Removed: {title}", title=removed.get("title")))
-        except IndexError:
+        tracks = self.playlists[name]
+        if not isinstance(index, int) or index < 1 or index > len(tracks):
             print(t("[!] Invalid number"))
+            return
+        removed = tracks.pop(index - 1)
+        self._save_playlists()
+        print(t("[-] Removed: {title}", title=removed.get("title")))
 
 
 # --------------------------------------------------------------------------
@@ -2344,6 +2755,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, EOFError):
         print("\n\n" + t("[!] Interrupted by user"))
         sys.exit(0)
