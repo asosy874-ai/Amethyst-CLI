@@ -543,7 +543,7 @@ RU: Dict[str, str] = {
     " {status} {pos} / {dur}  vol. {vol:3d}%  {bar}": " {status} {pos} / {dur}  громк. {vol:3d}%  {bar}",
     "  loading cover and lyrics…": "  загрузка обложки и текста…",
     "Lyrics not found": "Текст не найден",
-    " [+/-] vol.  [space] pause  [n] next  [s] stop  [q] quit": " [+/-] громк.  [пробел] пауза  [n] след.  [s] стоп  [q] выход",
+    " [+/-] vol.  [space] pause  [p] prev  [n] next  [s] stop  [q] quit": " [+/-] громк.  [пробел] пауза  [p] пред.  [n] след.  [s] стоп  [q] выход",
 
     # ---------- playlists ----------
     "[!] No playlists": "[!] Плейлистов нет",
@@ -1273,6 +1273,7 @@ class YouTubeMusicPlayer:
         self.playlists: Dict[str, List[Dict]] = {}
         self.account_playlists: Dict[str, Dict] = {}
         self.queue: List[Dict] = []
+        self.history: List[Dict] = []
         self.is_playing = False
         self.is_paused = False
         self.mpv: Optional[MpvController] = None
@@ -1992,15 +1993,24 @@ class YouTubeMusicPlayer:
         if sys.stdin.isatty():
             self._player_view()
 
-    def _start_track(self, track: Dict):
+    def _start_track(self, track: Dict, record_history: bool = True):
         with self._track_lock:
-            self._start_track_locked(track)
+            self._start_track_locked(track, record_history)
 
-    def _start_track_locked(self, track: Dict):
+    def _start_track_locked(self, track: Dict, record_history: bool = True):
         video_id = track.get("videoId")
         if not video_id:
             print(t("[!] Track has no videoId"))
             return
+
+        if (
+            record_history
+            and self.current_track
+            and self.current_track.get("videoId") != video_id
+        ):
+            self.history.append(self.current_track)
+            if len(self.history) > 50:
+                self.history.pop(0)
 
         self._halt()
         stop_event = threading.Event()
@@ -2021,25 +2031,42 @@ class YouTubeMusicPlayer:
         threading.Thread(target=self._fetch_meta, args=(dict(track),), daemon=True).start()
 
         page_url = f"https://music.youtube.com/watch?v={video_id}"
-        mpv = MpvController()
-        if mpv.start(page_url):
-            self.mpv = mpv
-        else:
+        direct = self.get_audio_url(video_id)
+        mpv = None
+        if direct:
+            mpv = MpvController()
+            if not mpv.start(direct):
+                if mpv.proc:
+                    mpv.stop()
+                mpv = None
+        if mpv is None:
             if not self.view_active:
                 print(t("[*] Direct open failed, extracting the audio stream via yt-dlp..."))
-            direct = self.get_audio_url(video_id)
-            if not direct:
+            mpv = MpvController()
+            if not mpv.start(page_url):
                 print(t("[!] Could not get the audio stream"))
                 if mpv.proc:
                     mpv.stop()
                 return
-            mpv = MpvController()
-            if not mpv.start(direct):
-                print(t("[!] mpv failed to start"))
+
+        deadline = time.time() + 6
+        while time.time() < deadline and mpv.alive() and mpv.get("duration") is None:
+            time.sleep(0.2)
+        if not mpv.alive() or mpv.get("duration") is None:
+            if direct is not None:
+                if mpv.proc:
+                    mpv.stop()
+                mpv = MpvController()
+                if mpv.start(page_url):
+                    deadline = time.time() + 6
+                    while time.time() < deadline and mpv.alive() and mpv.get("duration") is None:
+                        time.sleep(0.2)
+            if not mpv.alive() or mpv.get("duration") is None:
+                print(t("[!] Could not get the audio stream"))
                 if mpv.proc:
                     mpv.stop()
                 return
-            self.mpv = mpv
+        self.mpv = mpv
 
         if self.mpv is not None:
             self.mpv.command("set_property", "volume", self.volume)
@@ -2131,6 +2158,16 @@ class YouTubeMusicPlayer:
                 return False
             nxt = self.queue.pop(0)
             self._start_track(nxt)
+            return True
+
+    def skip_previous(self):
+        with self._track_lock:
+            if not self.history:
+                return False
+            prev = self.history.pop()
+            if self.current_track:
+                self.queue.insert(0, self.current_track)
+            self._start_track_locked(prev, record_history=False)
             return True
 
     def show_current(self):
@@ -2257,7 +2294,7 @@ class YouTubeMusicPlayer:
             lines.append(ln + "\x1b[K\n")
 
         footer = fit_text(
-            t(" [+/-] vol.  [space] pause  [n] next  [s] stop  [q] quit"),
+            t(" [+/-] vol.  [space] pause  [p] prev  [n] next  [s] stop  [q] quit"),
             cols,
         )
         lines.append("\x1b[2m" + footer + "\x1b[0m" + "\x1b[K\n")
@@ -2483,6 +2520,8 @@ class YouTubeMusicPlayer:
                                 self.resume()
                             else:
                                 self.pause()
+                        elif val in ("p", "P"):
+                            self.skip_previous()
                         elif val in ("n", "N"):
                             self.skip_next()
                         elif val in ("+", "="):
