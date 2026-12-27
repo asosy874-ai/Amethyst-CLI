@@ -1100,7 +1100,7 @@ class MpvController:
         self._buf = b""
         self._lock = threading.RLock()
 
-    def _connect(self, timeout: float = 10.0) -> bool:
+    def _connect(self, timeout: float = 30.0) -> bool:
         deadline = time.time() + timeout
         while time.time() < deadline:
             if self.proc is not None and self.proc.poll() is not None:
@@ -1110,7 +1110,7 @@ class MpvController:
                     self.sock = _PipeClient(self.sock_path)
                 else:
                     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                    s.settimeout(3)
+                    s.settimeout(30)
                     s.connect(self.sock_path)
                     self.sock = s
                 return True
@@ -1153,7 +1153,7 @@ class MpvController:
         return True
 
     def _read_response(self, rid: int):
-        deadline = time.time() + 3
+        deadline = time.time() + 30
         with self._lock:
             while time.time() < deadline:
                 if self.sock is None:
