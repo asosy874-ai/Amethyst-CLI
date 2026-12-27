@@ -429,6 +429,7 @@ RU: Dict[str, str] = {
     "4. Show a playlist": "4. Показать плейлист",
     "5. Remove a track from a playlist": "5. Удалить трек из плейлиста",
     "6. Play a playlist": "6. Воспроизвести плейлист",
+    "1. Normal  2. Shuffle": "1. Обычное  2. Шаффл",
     "7. Import/refresh playlists from account": "7. Импортировать/обновить плейлисты из аккаунта",
     "8. Play a playlist shuffled (no repeats)": "8. Воспроизвести плейлист в случайном порядке (без повторов)",
     "0. Back": "0. Назад",
@@ -934,6 +935,37 @@ def parse_lrc(text: str) -> List[Tuple[float, str]]:
             entries.append((secs, content))
     entries.sort(key=lambda e: e[0])
     return entries
+
+
+def find_local_lrc(track: Dict) -> Optional[str]:
+    """Ищет локальный *.lrc для трека в DATA_DIR/lyrics и в CWD."""
+    vid = track.get("videoId") or ""
+    title = (track.get("title") or "").strip()
+    artists = artist_names(track)
+
+    def safe(s: str) -> str:
+        return re.sub(r'[<>:"/\\|?*]+', "_", s).strip()
+
+    wanted = set()
+    if vid:
+        wanted.add(f"{vid}.lrc")
+    if title:
+        wanted.add(f"{safe(artists)} - {safe(title)}.lrc".lower())
+        wanted.add(f"{safe(title)}.lrc".lower())
+    title_key = safe(title).lower() if title else ""
+
+    for d in (os.path.join(DATA_DIR, "lyrics"), os.getcwd()):
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for name in names:
+            low = name.lower()
+            if not low.endswith(".lrc"):
+                continue
+            if low in wanted or (title_key and title_key in low):
+                return os.path.join(d, name)
+    return None
 
 
 def render_image_ansi(img, cols: int) -> List[str]:
@@ -1742,11 +1774,27 @@ class YouTubeMusicPlayer:
             cover_lines = None
             cover_img = None
 
-        # --- текст: LRCLIB ---
+        # --- локальный *.lrc (приоритет над сетью) ---
         try:
-            lyrics, plain = self._fetch_lrclib(track)
+            lrc_path = find_local_lrc(track)
+            if lrc_path:
+                with open(lrc_path, "r", encoding="utf-8", errors="replace") as f:
+                    txt = f.read()
+                synced = parse_lrc(txt)
+                if synced:
+                    lyrics = synced
+                    plain = "\n".join(line for _, line in synced if line)
+                else:
+                    plain = txt.strip() or None
         except Exception:
             lyrics, plain = None, None
+
+        # --- текст: LRCLIB ---
+        if lyrics is None and plain is None:
+            try:
+                lyrics, plain = self._fetch_lrclib(track)
+            except Exception:
+                lyrics, plain = None, None
 
         # --- fallback: тайминги/текст из YouTube Music ---
         if lyrics is None and plain is None:
@@ -2109,18 +2157,16 @@ class YouTubeMusicPlayer:
         if cols < 20 or rows < 14 or not img_w or not img_h:
             return 0, 0
 
-        header = 2          # название + прогресс/громкость
-        footer = 2          # визуализатор + подсказка по клавишам
+        header = 2
+        footer = 2
         margin = 1
-        # минимум строк под текст: половина свободной высоты, но 5..14
         free = max(1, rows - header - footer - margin)
         min_lyrics = max(5, min(14, free // 2))
         avail_rows = free - min_lyrics
         if avail_rows < 4:
             return 0, 0
 
-        aspect = float(img_h) / float(img_w)   # h/w
-        # высота картинки в клетках ≈ cols * aspect / 2
+        aspect = float(img_h) / float(img_w)
         max_by_height = int(avail_rows * 2.0 / aspect)
         max_by_width = cols - 2
         cc = max(8, min(48, max_by_width, max_by_height))
@@ -2234,7 +2280,7 @@ class YouTubeMusicPlayer:
                         if ch2 in arrows:
                             return ("arrow", arrows[ch2])
                         return ("seq", ch + ch2)
-                    if ch == "\x03":  # Ctrl+C
+                    if ch == "\x03":
                         return ("key", ch)
                     return ("key", ch)
                 time.sleep(0.01)
@@ -2258,7 +2304,6 @@ class YouTubeMusicPlayer:
         if ch != "\x1b":
             return ("key", ch)
 
-        # Возможно, это ESC-последовательность. Дочитываем остаток.
         seq = b""
         end = time.time() + 0.05
         while time.time() < end:
@@ -2276,11 +2321,11 @@ class YouTubeMusicPlayer:
                 break
             seq += b
             if seq.startswith(b"[<") and b in (b"M", b"m"):
-                break  # SGR mouse
+                break
             if seq.startswith(b"O") and len(seq) >= 2:
-                break  # SS3 (F-клавиши и т.п.)
+                break
             if seq.startswith(b"[") and len(seq) >= 2 and seq[-1:].isalpha():
-                break  # CSI (стрелки и т.п.)
+                break
 
         if not seq:
             return ("esc", None)
@@ -2336,7 +2381,6 @@ class YouTubeMusicPlayer:
             sys.stdout.flush()
 
             while True:
-                # условие выхода: трек закончился, очередь пуста, ничего не играет
                 if not self.is_playing and self.mpv is None and not self.queue:
                     idle_frames += 1
                     if idle_frames >= 3:
@@ -2352,7 +2396,6 @@ class YouTubeMusicPlayer:
                     cover_img = self.cover_image if self._meta_video_id == vid else None
                     cover_ansi = self.cover_ansi if self._meta_video_id == vid else None
 
-                # подбираем масштаб обложки под текущий размер окна
                 ccols = 0
                 crows = 0
                 ansi_lines: Optional[List[str]] = None
@@ -2369,8 +2412,6 @@ class YouTubeMusicPlayer:
                         ansi_lines = render_image_ansi(cover_img, ccols)
                         cover_rows = len(ansi_lines)
                 elif cover_ansi:
-                    # нет PIL/картинки — используем закэшированную ANSI-версию,
-                    # но не даём ей вылезти за пределы экрана
                     max_rows = max(0, rows - 7)
                     ansi_lines = cover_ansi[:max_rows]
                     cover_rows = len(ansi_lines)
@@ -2385,7 +2426,6 @@ class YouTubeMusicPlayer:
                     pos = mpv_now.get("time-pos")
                     dur = mpv_now.get("duration")
 
-                # полная перерисовка при смене трека/обложки/размера
                 full = (
                     vid != last_vid
                     or cover_ready != last_cover_ready
@@ -2429,8 +2469,6 @@ class YouTubeMusicPlayer:
                         pass
                 vis = self.visualizer.render(cols, vis_colors)
                 if vis:
-                    # Отдельная строка: обновляем полосы часто, не перерисовывая
-                    # обложку и лирику целиком.
                     sys.stdout.write(f"\x1b[{rows};1H" + vis + "\x1b[K")
                 sys.stdout.flush()
 
@@ -2468,7 +2506,6 @@ class YouTubeMusicPlayer:
                             self._seek(5)
                         elif val == "left":
                             self._seek(-5)
-                    # mouse / прочие последовательности — игнорируем
         finally:
             with self._track_lock:
                 self._halt()
@@ -2683,7 +2720,9 @@ def playlist_menu(player: YouTubeMusicPlayer):
         elif choice == "6":
             name = input(t("Playlist name: ")).strip()
             if name:
-                player.play_playlist(name)
+                print(t("1. Normal  2. Shuffle"))
+                mode = input("> ").strip()
+                player.play_playlist(name, shuffle=(mode == "2"))
         elif choice == "7":
             player.import_account_playlists()
         elif choice == "8":
